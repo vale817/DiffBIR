@@ -14,7 +14,8 @@ from ..pipeline import (
     SwinIRPipeline,
     Pipeline,
 )
-from ..model import SwinIR, ControlLDM, Diffusion
+from ..model import SwinIR, ControlLDM, Diffusion, TorchScriptIdentityEncoder
+from ..model.config import AttnMode, Config
 
 
 class CustomInferenceLoop(InferenceLoop):
@@ -34,6 +35,8 @@ class CustomInferenceLoop(InferenceLoop):
             self.load_captioner()
 
     def load_cldm(self) -> None:
+        if self.args.identity_ckpt:
+            Config.attn_mode = AttnMode.SDP
         self.cldm: ControlLDM = instantiate_from_config(self.train_cfg.model.cldm)
 
         # load pre-trained SD weight
@@ -48,6 +51,12 @@ class CustomInferenceLoop(InferenceLoop):
         control_weight = torch.load(self.args.ckpt, map_location="cpu")
         self.cldm.load_controlnet_from_ckpt(control_weight)
         print(f"load controlnet weight")
+        if self.args.identity_ckpt:
+            identity_weight = torch.load(self.args.identity_ckpt, map_location="cpu")
+            if "state_dict" in identity_weight:
+                identity_weight = identity_weight["state_dict"]
+            self.cldm.load_identity_state_dict(identity_weight)
+            print(f"load identity attention weight from {self.args.identity_ckpt}")
         self.cldm.eval().to(self.args.device)
         cast_type = {
             "fp32": torch.float32,
@@ -77,12 +86,21 @@ class CustomInferenceLoop(InferenceLoop):
 
     def load_pipeline(self) -> None:
         # NOTE: Choose the correct pipeline if SwinIR is not your stage-1 model.
+        identity_encoder = None
+        if self.args.identity_ckpt:
+            if not self.args.identity_encoder:
+                raise ValueError("--identity_encoder is required with --identity_ckpt")
+            identity_encoder = TorchScriptIdentityEncoder(
+                self.args.identity_encoder
+            ).eval().to(self.args.device)
         self.pipeline = SwinIRPipeline(
             self.cleaner,
             self.cldm,
             self.diffusion,
             self.cond_fn,
             self.args.device,
+            identity_encoder,
+            self.args.identity_scale,
         )
 
     def after_load_lq(self, lq: Image.Image) -> np.ndarray:

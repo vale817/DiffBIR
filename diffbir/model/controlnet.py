@@ -10,6 +10,7 @@ from .unet import (
     Downsample,
     AttentionBlock,
     UNetModel,
+    cast_context,
 )
 
 
@@ -27,7 +28,8 @@ class ControlledUnetModel(UNetModel):
         hs = []
         t_emb = timestep_embedding(timesteps, self.model_channels, repeat_only=False)
         emb = self.time_embed(t_emb)
-        h, emb, context = map(lambda t: t.type(self.dtype), (x, emb, context))
+        h, emb = map(lambda tensor: tensor.type(self.dtype), (x, emb))
+        context = cast_context(context, self.dtype)
         for module in self.input_blocks:
             h = module(h, emb, context)
             hs.append(h)

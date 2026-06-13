@@ -166,7 +166,15 @@ class MemoryEfficientCrossAttention(nn.Module):
 
 
 class SDPCrossAttention(nn.Module):
-    def __init__(self, query_dim, context_dim=None, heads=8, dim_head=64, dropout=0.0):
+    def __init__(
+        self,
+        query_dim,
+        context_dim=None,
+        heads=8,
+        dim_head=64,
+        dropout=0.0,
+        identity_context_dim=None,
+    ):
         super().__init__()
         print(
             f"Setting up {self.__class__.__name__} (sdp). Query dim is {query_dim}, context_dim is {context_dim} and using "
@@ -181,38 +189,76 @@ class SDPCrossAttention(nn.Module):
         self.to_q = nn.Linear(query_dim, inner_dim, bias=False)
         self.to_k = nn.Linear(context_dim, inner_dim, bias=False)
         self.to_v = nn.Linear(context_dim, inner_dim, bias=False)
+        self.to_k_id = None
+        self.to_v_id = None
+        if identity_context_dim is not None:
+            self.to_k_id = nn.Linear(identity_context_dim, inner_dim, bias=False)
+            self.to_v_id = nn.Linear(identity_context_dim, inner_dim, bias=False)
+            nn.init.normal_(self.to_k_id.weight, std=0.01)
+            nn.init.zeros_(self.to_v_id.weight)
 
         self.to_out = nn.Sequential(
             nn.Linear(inner_dim, query_dim), nn.Dropout(dropout)
         )
 
-    def forward(self, x, context=None, mask=None):
-        q = self.to_q(x)
-        context = default(context, x)
-        k = self.to_k(context)
-        v = self.to_v(context)
-
-        b, _, _ = q.shape
-        q, k, v = map(
-            lambda t: t.unsqueeze(3)
-            .reshape(b, t.shape[1], self.heads, self.dim_head)
+    def _attention(self, q, context, to_k, to_v, batch_size):
+        k = to_k(context)
+        v = to_v(context)
+        k, v = map(
+            lambda tensor: tensor.unsqueeze(3)
+            .reshape(batch_size, tensor.shape[1], self.heads, self.dim_head)
             .permute(0, 2, 1, 3)
-            .reshape(b * self.heads, t.shape[1], self.dim_head)
+            .reshape(batch_size * self.heads, tensor.shape[1], self.dim_head)
             .contiguous(),
-            (q, k, v),
+            (k, v),
         )
+        return F.scaled_dot_product_attention(q, k, v)
 
-        # actually compute the attention, what we cannot get enough of
-        out = F.scaled_dot_product_attention(q, k, v)
-
+    def forward(self, x, context=None, mask=None):
         if exists(mask):
             raise NotImplementedError
+        q = self.to_q(x)
+        identity_context = None
+        identity_scale = None
+        if isinstance(context, dict):
+            identity_context = context.get("identity")
+            identity_scale = context.get("identity_scale")
+            context = context["text"]
+        context = default(context, x)
+
+        b, _, _ = q.shape
+        q = (
+            q.unsqueeze(3)
+            .reshape(b, q.shape[1], self.heads, self.dim_head)
+            .permute(0, 2, 1, 3)
+            .reshape(b * self.heads, q.shape[1], self.dim_head)
+            .contiguous()
+        )
+        out = self._attention(q, context, self.to_k, self.to_v, b)
+
+        if identity_context is not None:
+            if self.to_k_id is None or self.to_v_id is None:
+                raise RuntimeError("identity attention is not enabled for this block")
+            out_id = self._attention(
+                q, identity_context, self.to_k_id, self.to_v_id, b
+            )
+            out_id = (
+                out_id.unsqueeze(0)
+                .reshape(b, self.heads, out_id.shape[1], self.dim_head)
+                .permute(0, 2, 1, 3)
+                .reshape(b, out_id.shape[1], self.heads * self.dim_head)
+            )
+            if identity_scale is not None:
+                out_id = out_id * identity_scale.to(out_id).view(b, 1, 1)
+
         out = (
             out.unsqueeze(0)
             .reshape(b, self.heads, out.shape[1], self.dim_head)
             .permute(0, 2, 1, 3)
             .reshape(b, out.shape[1], self.heads * self.dim_head)
         )
+        if identity_context is not None:
+            out = out + out_id
         return self.to_out(out)
 
 
@@ -233,6 +279,7 @@ class BasicTransformerBlock(nn.Module):
         gated_ff=True,
         checkpoint=True,
         disable_self_attn=False,
+        identity_context_dim=None,
     ):
         super().__init__()
         attn_cls = self.ATTENTION_MODES[Config.attn_mode]
@@ -251,6 +298,11 @@ class BasicTransformerBlock(nn.Module):
             heads=n_heads,
             dim_head=d_head,
             dropout=dropout,
+            **(
+                {"identity_context_dim": identity_context_dim}
+                if attn_cls is SDPCrossAttention
+                else {}
+            ),
         )  # is self-attn if context is none
         self.norm1 = nn.LayerNorm(dim)
         self.norm2 = nn.LayerNorm(dim)
@@ -258,8 +310,28 @@ class BasicTransformerBlock(nn.Module):
         self.checkpoint = checkpoint
 
     def forward(self, x, context=None):
-        return checkpoint(
-            self._forward, (x, context), self.parameters(), self.checkpoint
+        if isinstance(context, dict):
+            return checkpoint(
+                self._forward_identity,
+                (
+                    x,
+                    context["text"],
+                    context["identity"],
+                    context["identity_scale"],
+                ),
+                self.parameters(),
+                self.checkpoint,
+            )
+        return checkpoint(self._forward, (x, context), self.parameters(), self.checkpoint)
+
+    def _forward_identity(self, x, text, identity, identity_scale):
+        return self._forward(
+            x,
+            {
+                "text": text,
+                "identity": identity,
+                "identity_scale": identity_scale,
+            },
         )
 
     def _forward(self, x, context=None):
@@ -295,6 +367,7 @@ class SpatialTransformer(nn.Module):
         disable_self_attn=False,
         use_linear=False,
         use_checkpoint=True,
+        identity_context_dim=None,
     ):
         super().__init__()
         if exists(context_dim) and not isinstance(context_dim, list):
@@ -319,6 +392,7 @@ class SpatialTransformer(nn.Module):
                     context_dim=context_dim[d],
                     disable_self_attn=disable_self_attn,
                     checkpoint=use_checkpoint,
+                    identity_context_dim=identity_context_dim,
                 )
                 for d in range(depth)
             ]

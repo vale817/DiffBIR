@@ -19,6 +19,15 @@ from .util import (
 from .attention import SpatialTransformer
 
 
+def cast_context(context, dtype):
+    if isinstance(context, dict):
+        return {
+            key: value.type(dtype) if torch.is_tensor(value) else value
+            for key, value in context.items()
+        }
+    return context.type(dtype)
+
+
 class TimestepBlock(nn.Module):
     """
     Any module where forward() takes timestep embeddings as a second argument.
@@ -418,6 +427,7 @@ class UNetModel(nn.Module):
         num_attention_blocks=None,
         disable_middle_self_attn=False,
         use_linear_in_transformer=False,
+        identity_context_dim=None,
     ):
         super().__init__()
         if use_spatial_transformer:
@@ -538,7 +548,8 @@ class UNetModel(nn.Module):
                             ) if not use_spatial_transformer else SpatialTransformer(
                                 ch, num_heads, dim_head, depth=transformer_depth, context_dim=context_dim,
                                 disable_self_attn=disabled_sa, use_linear=use_linear_in_transformer,
-                                use_checkpoint=use_checkpoint
+                                use_checkpoint=use_checkpoint,
+                                identity_context_dim=identity_context_dim,
                             )
                         )
                 self.input_blocks.append(TimestepEmbedSequential(*layers))
@@ -595,7 +606,8 @@ class UNetModel(nn.Module):
             ) if not use_spatial_transformer else SpatialTransformer(  # always uses a self-attn
                             ch, num_heads, dim_head, depth=transformer_depth, context_dim=context_dim,
                             disable_self_attn=disable_middle_self_attn, use_linear=use_linear_in_transformer,
-                            use_checkpoint=use_checkpoint
+                            use_checkpoint=use_checkpoint,
+                            identity_context_dim=identity_context_dim,
                         ),
             ResBlock(
                 ch,
@@ -649,7 +661,8 @@ class UNetModel(nn.Module):
                             ) if not use_spatial_transformer else SpatialTransformer(
                                 ch, num_heads, dim_head, depth=transformer_depth, context_dim=context_dim,
                                 disable_self_attn=disabled_sa, use_linear=use_linear_in_transformer,
-                                use_checkpoint=use_checkpoint
+                                use_checkpoint=use_checkpoint,
+                                identity_context_dim=identity_context_dim,
                             )
                         )
                 if level and i == self.num_res_blocks[level]:
@@ -704,7 +717,8 @@ class UNetModel(nn.Module):
             assert y.shape[0] == x.shape[0]
             emb = emb + self.label_emb(y)
 
-        h, emb, context = map(lambda t: t.type(self.dtype), (x, emb, context))
+        h, emb = map(lambda tensor: tensor.type(self.dtype), (x, emb))
+        context = cast_context(context, self.dtype)
         for module in self.input_blocks:
             h = module(h, emb, context)
             hs.append(h)

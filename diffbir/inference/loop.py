@@ -18,6 +18,7 @@ from .pretrained_models import MODELS
 from ..pipeline import Pipeline
 from ..utils.cond_fn import MSEGuidance, WeightedMSEGuidance
 from ..model import ControlLDM, Diffusion
+from ..model.config import AttnMode, Config
 from ..utils.caption import (
     LLaVACaptioner,
     EmptyCaptioner,
@@ -46,9 +47,19 @@ class InferenceLoop:
     def load_cleaner(self) -> None: ...
 
     def load_cldm(self) -> None:
-        self.cldm: ControlLDM = instantiate_from_config(
-            OmegaConf.load("configs/inference/cldm.yaml")
-        )
+        cldm_cfg = OmegaConf.load("configs/inference/cldm.yaml")
+        if self.args.identity_ckpt:
+            if self.args.task != "face":
+                raise ValueError("stage-1 identity attention currently supports face only")
+            Config.attn_mode = AttnMode.SDP
+            cldm_cfg.params.unet_cfg.identity_context_dim = 1024
+            cldm_cfg.params.identity_projector_cfg = {
+                "embedding_dim": 512,
+                "hidden_dim": 1024,
+                "context_dim": 1024,
+                "num_tokens": 4,
+            }
+        self.cldm: ControlLDM = instantiate_from_config(cldm_cfg)
 
         # load pre-trained SD weight
         if self.args.version == "v2.1":
@@ -79,6 +90,12 @@ class InferenceLoop:
             control_weight = load_model_from_url(MODELS["v2.1"])
         self.cldm.load_controlnet_from_ckpt(control_weight)
         print(f"load controlnet weight")
+        if self.args.identity_ckpt:
+            identity_weight = torch.load(self.args.identity_ckpt, map_location="cpu")
+            if "state_dict" in identity_weight:
+                identity_weight = identity_weight["state_dict"]
+            self.cldm.load_identity_state_dict(identity_weight)
+            print(f"load identity attention weight from {self.args.identity_ckpt}")
         self.cldm.eval().to(self.args.device)
         cast_type = {
             "fp32": torch.float32,

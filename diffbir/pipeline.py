@@ -51,12 +51,16 @@ class Pipeline:
         diffusion: Diffusion,
         cond_fn: Guidance | None,
         device: str,
+        identity_encoder: nn.Module | None = None,
+        identity_scale: float = 0.0,
     ) -> None:
         self.cleaner = cleaner
         self.cldm = cldm
         self.diffusion = diffusion
         self.cond_fn = cond_fn
         self.device = device
+        self.identity_encoder = identity_encoder
+        self.identity_scale = identity_scale
         self.output_size: Tuple[int, int] = None
 
     def set_output_size(self, lq_size: Tuple[int]) -> None:
@@ -93,7 +97,10 @@ class Pipeline:
         s_noise: float,
         eta: float,
         order: int,
+        identity_embedding: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if identity_embedding is not None and cldm_tiled:
+            raise ValueError("stage-1 identity attention does not support CLDM tiling")
         bs, _, h0, w0 = cond_img.shape
         # 1. Pad condition image for VAE encoding (scale factor = 8)
         # 1.1 Whether or not tiled inference is used, the input image size for the VAE must be a multiple of 8.
@@ -119,12 +126,16 @@ class Pipeline:
                 [pos_prompt] * bs,
                 vae_encoder_tiled,
                 vae_encoder_tile_size,
+                identity_embedding=identity_embedding,
+                identity_scale=self.identity_scale,
             )
             uncond = self.cldm.prepare_condition(
                 cond_img,
                 [neg_prompt] * bs,
                 vae_encoder_tiled,
                 vae_encoder_tile_size,
+                identity_embedding=identity_embedding,
+                identity_scale=self.identity_scale,
             )
         h1, w1 = cond["c_img"].shape[2:]
         # 2. Pad condition latent for U-Net inference (scale factor = 8)
@@ -274,6 +285,10 @@ class Pipeline:
             cond_img = self.apply_cleaner(
                 lq_tensor, cleaner_tiled, cleaner_tile_size, cleaner_tile_stride
             )
+        identity_embedding = None
+        if self.identity_encoder is not None and self.identity_scale != 0:
+            with VRAMPeakMonitor("encoding stage-1 identity"):
+                identity_embedding = self.identity_encoder(cond_img.clamp(0, 1))
         assert all(x >= 512 for x in cond_img.shape[2:]), (
             "The resolution of stage-1 model output should be greater than 512, "
             "since it will be used as condition for stage-2 model."
@@ -302,6 +317,7 @@ class Pipeline:
             s_noise,
             eta,
             order,
+            identity_embedding,
         )
         sample = F.interpolate(
             wavelet_reconstruction((sample + 1) / 2, cond_img),

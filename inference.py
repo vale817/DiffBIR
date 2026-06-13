@@ -84,6 +84,24 @@ def parse_args() -> Namespace:
         default="",
         help="Path to saved checkpoint. Only works when version is custom.",
     )
+    parser.add_argument(
+        "--identity_ckpt",
+        type=str,
+        default="",
+        help="Path to a stage-1 identity attention checkpoint.",
+    )
+    parser.add_argument(
+        "--identity_encoder",
+        type=str,
+        default="",
+        help="Path to an aligned-face ArcFace-compatible TorchScript model.",
+    )
+    parser.add_argument(
+        "--identity_scale",
+        type=float,
+        default=1.0,
+        help="Strength of the decoupled identity attention branch.",
+    )
     # sampling parameters
     parser.add_argument(
         "--sampler",

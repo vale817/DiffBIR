@@ -8,6 +8,8 @@ from .vae import AutoencoderKL
 from .util import GroupNorm32
 from .clip import FrozenOpenCLIPEmbedder
 from .distributions import DiagonalGaussianDistribution
+from .identity import IdentityTokenProjector
+from .config import AttnMode, Config
 from ..utils.tilevae import VAEHook
 
 
@@ -20,13 +22,28 @@ def disabled_train(self: nn.Module) -> nn.Module:
 class ControlLDM(nn.Module):
 
     def __init__(
-        self, unet_cfg, vae_cfg, clip_cfg, controlnet_cfg, latent_scale_factor
+        self,
+        unet_cfg,
+        vae_cfg,
+        clip_cfg,
+        controlnet_cfg,
+        latent_scale_factor,
+        identity_projector_cfg=None,
     ):
         super().__init__()
+        if identity_projector_cfg is not None and Config.attn_mode != AttnMode.SDP:
+            raise RuntimeError(
+                "stage-1 identity attention currently requires ATTN_MODE=sdp"
+            )
         self.unet = ControlledUnetModel(**unet_cfg)
         self.vae = AutoencoderKL(**vae_cfg)
         self.clip = FrozenOpenCLIPEmbedder(**clip_cfg)
         self.controlnet = ControlNet(**controlnet_cfg)
+        self.identity_projector = (
+            IdentityTokenProjector(**identity_projector_cfg)
+            if identity_projector_cfg is not None
+            else None
+        )
         self.scale_factor = latent_scale_factor
         self.control_scales = [1.0] * 13
 
@@ -146,8 +163,10 @@ class ControlLDM(nn.Module):
         txt: List[str],
         tiled: bool = False,
         tile_size: int = -1,
+        identity_embedding: torch.Tensor | None = None,
+        identity_scale: float | torch.Tensor = 0.0,
     ) -> Dict[str, torch.Tensor]:
-        return dict(
+        condition = dict(
             c_txt=self.clip.encode(txt),
             c_img=self.vae_encode(
                 cond_img * 2 - 1,
@@ -156,20 +175,82 @@ class ControlLDM(nn.Module):
                 tile_size=tile_size,
             ),
         )
+        if identity_embedding is not None:
+            if self.identity_projector is None:
+                raise RuntimeError("identity projector is not configured")
+            condition["c_id"] = identity_embedding
+            if torch.is_tensor(identity_scale):
+                scale = identity_scale.to(identity_embedding)
+            else:
+                scale = identity_embedding.new_full(
+                    (identity_embedding.size(0),), identity_scale
+                )
+            condition["c_id_scale"] = scale
+        return condition
 
     def forward(self, x_noisy, t, cond):
         c_txt = cond["c_txt"]
         c_img = cond["c_img"]
         control = self.controlnet(x=x_noisy, hint=c_img, timesteps=t, context=c_txt)
         control = [c * scale for c, scale in zip(control, self.control_scales)]
+        unet_context = c_txt
+        if "c_id" in cond:
+            identity_scale = cond["c_id_scale"]
+            if torch.any(identity_scale != 0):
+                identity_tokens = self.identity_projector(cond["c_id"])
+                unet_context = {
+                    "text": c_txt,
+                    "identity": identity_tokens,
+                    "identity_scale": identity_scale,
+                }
         eps = self.unet(
             x=x_noisy,
             timesteps=t,
-            context=c_txt,
+            context=unet_context,
             control=control,
             only_mid_control=False,
         )
         return eps
+
+    def set_identity_trainable(self) -> None:
+        if self.identity_projector is None:
+            raise RuntimeError("identity projector is not configured")
+        for parameter in self.parameters():
+            parameter.requires_grad = False
+        for parameter in self.identity_projector.parameters():
+            parameter.requires_grad = True
+        found_attention = False
+        for name, parameter in self.unet.named_parameters():
+            if ".to_k_id." in name or ".to_v_id." in name:
+                parameter.requires_grad = True
+                found_attention = True
+        if not found_attention:
+            raise RuntimeError("UNet has no identity attention parameters")
+
+    def identity_parameters(self):
+        return (parameter for parameter in self.parameters() if parameter.requires_grad)
+
+    def identity_state_dict(self) -> Dict[str, torch.Tensor]:
+        return {
+            name: tensor
+            for name, tensor in self.state_dict().items()
+            if name.startswith("identity_projector.")
+            or ".to_k_id." in name
+            or ".to_v_id." in name
+        }
+
+    def load_identity_state_dict(
+        self, state_dict: Dict[str, torch.Tensor], strict: bool = True
+    ) -> None:
+        incompatible = self.load_state_dict(state_dict, strict=False)
+        unexpected = incompatible.unexpected_keys
+        expected = set(self.identity_state_dict())
+        missing = sorted(expected - set(state_dict))
+        if strict and (missing or unexpected):
+            raise RuntimeError(
+                f"invalid identity checkpoint, missing={missing}, "
+                f"unexpected={unexpected}"
+            )
 
     def cast_dtype(self, dtype: torch.dtype) -> "ControlLDM":
         self.unet.dtype = dtype

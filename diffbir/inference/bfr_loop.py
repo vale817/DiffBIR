@@ -10,6 +10,7 @@ from ..utils.common import (
 )
 from ..pipeline import SwinIRPipeline
 from ..model import SwinIR
+from ..model import TorchScriptIdentityEncoder
 
 
 class BFRInferenceLoop(InferenceLoop):
@@ -23,8 +24,21 @@ class BFRInferenceLoop(InferenceLoop):
         self.cleaner.eval().to(self.args.device)
 
     def load_pipeline(self) -> None:
+        identity_encoder = None
+        if self.args.identity_ckpt:
+            if not self.args.identity_encoder:
+                raise ValueError("--identity_encoder is required with --identity_ckpt")
+            identity_encoder = TorchScriptIdentityEncoder(
+                self.args.identity_encoder
+            ).eval().to(self.args.device)
         self.pipeline = SwinIRPipeline(
-            self.cleaner, self.cldm, self.diffusion, self.cond_fn, self.args.device
+            self.cleaner,
+            self.cldm,
+            self.diffusion,
+            self.cond_fn,
+            self.args.device,
+            identity_encoder,
+            self.args.identity_scale,
         )
 
     def after_load_lq(self, lq: Image.Image) -> np.ndarray:
